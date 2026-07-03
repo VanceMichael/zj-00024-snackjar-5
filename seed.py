@@ -1,8 +1,8 @@
-from datetime import date, timedelta
+from datetime import date, timedelta, datetime
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
-from models import Base, Snack, Batch, Pickup
-from services import SnackService, BatchService, PickupService
+from models import Base, Snack, Batch, Pickup, Activity, ActivityItem, ActivityParticipant, ActivityPickup
+from services import SnackService, BatchService, PickupService, ActivityService
 
 DATABASE_URI = 'sqlite:///snack_inventory.db'
 engine = create_engine(DATABASE_URI, connect_args={'check_same_thread': False})
@@ -153,12 +153,110 @@ def seed_data():
     for p in pickups:
         print(f"  [{p.batch.snack.name}] {p.person} 领取 {p.quantity}个")
     
+    print('\n=== 创建共享活动 ===')
+    
+    activity_service = ActivityService(session)
+    
+    tea_time_start = datetime.now() - timedelta(hours=1)
+    tea_time_end = datetime.now() + timedelta(hours=2)
+    
+    activity = activity_service.create_activity(
+        name='周五下午茶活动',
+        start_time=tea_time_start,
+        end_time=tea_time_end,
+        notes='周五下午茶时光，临时提高零食领取额度'
+    )
+    
+    print(f"  创建活动: {activity.name}")
+    print(f"  时间: {tea_time_start.strftime('%Y-%m-%d %H:%M')} ~ {tea_time_end.strftime('%Y-%m-%d %H:%M')}")
+    
+    print('\n=== 添加活动商品 ===')
+    
+    oreo = snacks[0]
+    result, error = activity_service.add_activity_item(
+        activity_id=activity.id,
+        snack_id=oreo.id,
+        quantity=20,
+        activity_limit=3,
+        min_stock_threshold=5
+    )
+    if result:
+        for item in result:
+            print(f"  ✅ [{item.snack.name}] 预留{item.allocated_quantity}个, 每人限领{item.activity_limit}个")
+    else:
+        print(f"  ❌ 添加失败: {error}")
+    
+    pistachio = snacks[3]
+    result, error = activity_service.add_activity_item(
+        activity_id=activity.id,
+        snack_id=pistachio.id,
+        quantity=10,
+        activity_limit=2,
+        min_stock_threshold=5
+    )
+    if result:
+        for item in result:
+            print(f"  ✅ [{item.snack.name}] 预留{item.allocated_quantity}个, 每人限领{item.activity_limit}个")
+    else:
+        print(f"  ❌ 添加失败: {error}")
+    
+    chocolate = snacks[6]
+    result, error = activity_service.add_activity_item(
+        activity_id=activity.id,
+        snack_id=chocolate.id,
+        quantity=10,
+        activity_limit=2,
+        min_stock_threshold=5
+    )
+    if result:
+        for item in result:
+            print(f"  ✅ [{item.snack.name}] 预留{item.allocated_quantity}个, 每人限领{item.activity_limit}个")
+    else:
+        print(f"  ❌ 添加失败: {error}")
+    
+    print('\n=== 添加活动参与者 ===')
+    
+    participants, error = activity_service.add_participants(
+        activity_id=activity.id,
+        persons=['张三', '李四', '王五', '赵六', '小明', '小红']
+    )
+    if participants:
+        print(f"  添加参与者: {', '.join([p.person for p in participants])}")
+    else:
+        print(f"  ❌ 添加失败: {error}")
+    
+    print('\n=== 开始活动 ===')
+    
+    activity, error = activity_service.start_activity(activity.id)
+    if activity:
+        print(f"  ✅ 活动已开始, 当前状态: {activity.status}")
+    else:
+        print(f"  ❌ 开始失败: {error}")
+    
+    print('\n=== 活动内领取记录 ===')
+    
+    activity_service.activity_pick_up(activity_id=activity.id, snack_id=oreo.id, person='张三', quantity=2)
+    activity_service.activity_pick_up(activity_id=activity.id, snack_id=pistachio.id, person='张三', quantity=1)
+    activity_service.activity_pick_up(activity_id=activity.id, snack_id=oreo.id, person='李四', quantity=1)
+    activity_service.activity_pick_up(activity_id=activity.id, snack_id=pistachio.id, person='李四', quantity=2)
+    activity_service.activity_pick_up(activity_id=activity.id, snack_id=chocolate.id, person='王五', quantity=1)
+    activity_service.activity_pick_up(activity_id=activity.id, snack_id=oreo.id, person='王五', quantity=1)
+    activity_service.activity_pick_up(activity_id=activity.id, snack_id=chocolate.id, person='赵六', quantity=2)
+    
+    activity_pickups = session.query(ActivityPickup).all()
+    for p in activity_pickups:
+        print(f"  [{p.activity_item.snack.name}] {p.person} 领取 {p.quantity}个")
+    
     print('\n=== 样例数据导入完成 ===')
     print(f"零食种类: {len(snacks)}")
     print(f"入库批次: {len(batches)}")
-    print(f"领取记录: {len(pickups)}")
+    print(f"日常领取记录: {len(pickups)}")
+    print(f"活动数量: {session.query(Activity).count()}")
+    print(f"活动商品: {session.query(ActivityItem).count()}")
+    print(f"活动参与者: {session.query(ActivityParticipant).count()}")
+    print(f"活动领取记录: {len(activity_pickups)}")
     
-    return snacks
+    return snacks, activity
 
 
 if __name__ == '__main__':

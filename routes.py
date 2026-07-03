@@ -1,5 +1,5 @@
 from flask import Blueprint, jsonify, request
-from services import SnackService, BatchService, PickupService, StatisticsService
+from services import SnackService, BatchService, PickupService, StatisticsService, ActivityService
 from datetime import datetime
 
 api = Blueprint('api', __name__)
@@ -153,4 +153,176 @@ def get_snack_stock_detail(snack_id):
     from app import session
     service = StatisticsService(session)
     result = service.get_snack_stock_detail(snack_id)
+    return jsonify(result)
+
+
+@api.route('/statistics/activity-affected-stock', methods=['GET'])
+def get_activity_affected_stock():
+    from app import session
+    service = StatisticsService(session)
+    result = service.get_activity_affected_stock()
+    return jsonify(result)
+
+
+@api.route('/activities', methods=['GET'])
+def get_activities():
+    from app import session
+    service = ActivityService(session)
+    status = request.args.get('status')
+    activities = service.get_activities(status=status)
+    return jsonify([a.to_dict() for a in activities])
+
+
+@api.route('/activities', methods=['POST'])
+def create_activity():
+    from app import session
+    data = request.get_json()
+    service = ActivityService(session)
+    
+    start_time = datetime.strptime(data['start_time'], '%Y-%m-%d %H:%M:%S')
+    end_time = datetime.strptime(data['end_time'], '%Y-%m-%d %H:%M:%S')
+    
+    activity = service.create_activity(
+        name=data['name'],
+        start_time=start_time,
+        end_time=end_time,
+        notes=data.get('notes', '')
+    )
+    return jsonify(activity.to_dict()), 201
+
+
+@api.route('/activities/<int:activity_id>', methods=['GET'])
+def get_activity(activity_id):
+    from app import session
+    service = ActivityService(session)
+    activity = service.get_activity(activity_id)
+    if not activity:
+        return jsonify({'error': '活动不存在'}), 404
+    
+    items = service.get_activity_items(activity_id)
+    participants = service.get_participants(activity_id)
+    
+    return jsonify({
+        **activity.to_dict(),
+        'items': [i.to_dict() for i in items],
+        'participants': [p.to_dict() for p in participants]
+    })
+
+
+@api.route('/activities/<int:activity_id>/items', methods=['POST'])
+def add_activity_item(activity_id):
+    from app import session
+    data = request.get_json()
+    service = ActivityService(session)
+    
+    items, error = service.add_activity_item(
+        activity_id=activity_id,
+        snack_id=data['snack_id'],
+        quantity=data['quantity'],
+        activity_limit=data.get('activity_limit', 1),
+        min_stock_threshold=data.get('min_stock_threshold', 0)
+    )
+    
+    if error:
+        return jsonify({'error': error}), 400
+    
+    return jsonify([i.to_dict() for i in items]), 201
+
+
+@api.route('/activities/<int:activity_id>/participants', methods=['POST'])
+def add_participants(activity_id):
+    from app import session
+    data = request.get_json()
+    service = ActivityService(session)
+    
+    persons = data.get('persons', [])
+    participants, error = service.add_participants(activity_id, persons)
+    
+    if error:
+        return jsonify({'error': error}), 400
+    
+    return jsonify([p.to_dict() for p in participants]), 201
+
+
+@api.route('/activities/<int:activity_id>/start', methods=['POST'])
+def start_activity(activity_id):
+    from app import session
+    service = ActivityService(session)
+    
+    activity, error = service.start_activity(activity_id)
+    
+    if error:
+        return jsonify({'error': error}), 400
+    
+    return jsonify(activity.to_dict())
+
+
+@api.route('/activities/<int:activity_id>/end', methods=['POST'])
+def end_activity(activity_id):
+    from app import session
+    service = ActivityService(session)
+    
+    activity, error = service.end_activity(activity_id)
+    
+    if error:
+        return jsonify({'error': error}), 400
+    
+    return jsonify(activity.to_dict())
+
+
+@api.route('/activities/<int:activity_id>/cancel', methods=['POST'])
+def cancel_activity(activity_id):
+    from app import session
+    service = ActivityService(session)
+    
+    activity, error = service.cancel_activity(activity_id)
+    
+    if error:
+        return jsonify({'error': error}), 400
+    
+    return jsonify(activity.to_dict())
+
+
+@api.route('/activities/<int:activity_id>/pickup', methods=['POST'])
+def activity_pickup(activity_id):
+    from app import session
+    data = request.get_json()
+    service = ActivityService(session)
+    
+    pickups, error = service.activity_pick_up(
+        activity_id=activity_id,
+        snack_id=data['snack_id'],
+        person=data['person'],
+        quantity=data.get('quantity', 1)
+    )
+    
+    if error:
+        return jsonify({'error': error}), 400
+    
+    return jsonify([p.to_dict() for p in pickups]), 201
+
+
+@api.route('/activities/<int:activity_id>/statistics', methods=['GET'])
+def get_activity_statistics(activity_id):
+    from app import session
+    service = ActivityService(session)
+    
+    result, error = service.get_activity_statistics(activity_id)
+    
+    if error:
+        return jsonify({'error': error}), 400
+    
+    return jsonify(result)
+
+
+@api.route('/activities/<int:activity_id>/review', methods=['GET'])
+def get_activity_review(activity_id):
+    from app import session
+    service = ActivityService(session)
+    
+    result, error = service.get_activity_review(activity_id)
+    
+    if error:
+        return jsonify({'error': error}), 400
+    
     return jsonify(result)
