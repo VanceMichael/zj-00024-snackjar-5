@@ -196,20 +196,72 @@ class StatisticsService:
     def __init__(self, session):
         self.session = session
     
-    def get_stock_by_category(self):
-        result = self.session.query(
+    def get_stock_by_category(self, near_expiry_days=7):
+        today = date.today()
+        near_expiry_threshold = today + relativedelta(days=near_expiry_days)
+        
+        valid_stock = self.session.query(
             Snack.category,
-            coalesce(func.sum(Batch.remaining), 0).label('total_stock')
+            coalesce(func.sum(Batch.remaining), 0).label('valid_stock')
         )\
         .outerjoin(Batch, and_(
             Batch.snack_id == Snack.id,
-            Batch.expiry_date >= date.today(),
+            Batch.expiry_date >= today,
             Batch.remaining > 0
         ))\
         .group_by(Snack.category)\
         .all()
         
-        return [{'category': r.category, 'total_stock': r.total_stock or 0} for r in result]
+        near_expiry_stock = self.session.query(
+            Snack.category,
+            coalesce(func.sum(Batch.remaining), 0).label('near_expiry_stock')
+        )\
+        .outerjoin(Batch, and_(
+            Batch.snack_id == Snack.id,
+            Batch.expiry_date >= today,
+            Batch.expiry_date <= near_expiry_threshold,
+            Batch.remaining > 0
+        ))\
+        .group_by(Snack.category)\
+        .all()
+        
+        expired_stock = self.session.query(
+            Snack.category,
+            coalesce(func.sum(Batch.remaining), 0).label('expired_stock')
+        )\
+        .outerjoin(Batch, and_(
+            Batch.snack_id == Snack.id,
+            Batch.expiry_date < today,
+            Batch.remaining > 0
+        ))\
+        .group_by(Snack.category)\
+        .all()
+        
+        result_dict = {}
+        for r in valid_stock:
+            result_dict[r.category] = {
+                'category': r.category,
+                'valid_stock': r.valid_stock or 0,
+                'near_expiry_stock': 0,
+                'expired_stock': 0,
+                'total_stock': r.valid_stock or 0,
+                'near_expiry_ratio': 0
+            }
+        
+        for r in near_expiry_stock:
+            if r.category in result_dict:
+                result_dict[r.category]['near_expiry_stock'] = r.near_expiry_stock or 0
+        
+        for r in expired_stock:
+            if r.category in result_dict:
+                result_dict[r.category]['expired_stock'] = r.expired_stock or 0
+        
+        for category, data in result_dict.items():
+            data['total_stock'] = data['valid_stock'] + data['expired_stock']
+            if data['valid_stock'] > 0:
+                data['near_expiry_ratio'] = round(data['near_expiry_stock'] / data['valid_stock'], 2)
+        
+        return sorted(result_dict.values(), key=lambda x: x['total_stock'], reverse=True)
     
     def get_pickup_by_person(self, days=30):
         start_date = date.today() - relativedelta(days=days)
@@ -225,11 +277,11 @@ class StatisticsService:
         
         return [{'person': r.person, 'total_picked': r.total_picked or 0} for r in result]
     
-    def get_expiring_batches(self, days=7):
+    def get_expiring_batches(self, days=7, urgent_ratio_threshold=0.5):
         today = date.today()
         expiry_threshold = today + relativedelta(days=days)
         
-        batches = self.session.query(Batch)\
+        expiring_batches = self.session.query(Batch)\
             .join(Snack)\
             .filter(and_(
                 Batch.remaining > 0,
@@ -239,40 +291,123 @@ class StatisticsService:
             .order_by(Batch.expiry_date)\
             .all()
         
-        return [{
+        expiring_list = [{
             'batch_id': b.id,
+            'snack_id': b.snack_id,
             'snack_name': b.snack.name,
             'category': b.snack.category,
             'remaining': b.remaining,
             'expiry_date': b.expiry_date.isoformat(),
-            'days_until_expiry': (b.expiry_date - today).days
-        } for b in batches]
+            'days_until_expiry': (b.expiry_date - today).days,
+            'source': b.source,
+            'notes': b.notes
+        } for b in expiring_batches]
+        
+        snack_groups = {}
+        for item in expiring_list:
+            snack_id = item['snack_id']
+            if snack_id not in snack_groups:
+                snack_groups[snack_id] = {
+                    'snack_id': snack_id,
+                    'snack_name': item['snack_name'],
+                    'category': item['category'],
+                    'near_expiry_stock': 0,
+                    'total_valid_stock': 0,
+                    'near_expiry_ratio': 0,
+                    'urgent': False,
+                    'batches': []
+                }
+            snack_groups[snack_id]['near_expiry_stock'] += item['remaining']
+            snack_groups[snack_id]['batches'].append(item)
+        
+        for snack_id, group in snack_groups.items():
+            all_batches = self.session.query(Batch)\
+                .filter(and_(
+                    Batch.snack_id == snack_id,
+                    Batch.remaining > 0,
+                    Batch.expiry_date >= today
+                ))\
+                .all()
+            group['total_valid_stock'] = sum(b.remaining for b in all_batches)
+            
+            if group['total_valid_stock'] > 0:
+                group['near_expiry_ratio'] = round(group['near_expiry_stock'] / group['total_valid_stock'], 2)
+                group['urgent'] = group['near_expiry_ratio'] >= urgent_ratio_threshold
+        
+        snack_summary = sorted(snack_groups.values(), key=lambda x: (not x['urgent'], x['near_expiry_ratio']), reverse=True)
+        
+        return {
+            'expiring_batches': expiring_list,
+            'snack_summary': snack_summary,
+            'urgent_count': sum(1 for g in snack_groups.values() if g['urgent']),
+            'total_expiring_items': sum(g['near_expiry_stock'] for g in snack_groups.values())
+        }
     
-    def get_replenishment_needs(self, threshold=10):
-        current_stock_expr = coalesce(func.sum(Batch.remaining), 0).label('current_stock')
+    def get_replenishment_needs(self, threshold=10, days_lookback=30, planning_days=14, near_expiry_days=7, near_expiry_discount=0.3):
+        today = date.today()
+        near_expiry_threshold = today + relativedelta(days=near_expiry_days)
+        start_date = today - relativedelta(days=days_lookback)
         
-        result = self.session.query(
-            Snack.id,
-            Snack.name,
-            Snack.category,
-            current_stock_expr
-        )\
-        .outerjoin(Batch, and_(
-            Batch.snack_id == Snack.id,
-            Batch.expiry_date >= date.today(),
-            Batch.remaining > 0
-        ))\
-        .group_by(Snack.id, Snack.name, Snack.category)\
-        .having(current_stock_expr < threshold)\
-        .all()
+        snacks = self.session.query(Snack).all()
+        result = []
         
-        return [{
-            'snack_id': r.id,
-            'snack_name': r.name,
-            'category': r.category,
-            'current_stock': r.current_stock or 0,
-            'suggested_replenish': max(0, threshold - (r.current_stock or 0))
-        } for r in result]
+        for snack in snacks:
+            batches = self.session.query(Batch)\
+                .filter(Batch.snack_id == snack.id)\
+                .order_by(Batch.expiry_date)\
+                .all()
+            
+            total_valid = sum(b.remaining for b in batches if b.expiry_date >= today)
+            near_expiry_stock = sum(b.remaining for b in batches if near_expiry_threshold >= b.expiry_date >= today)
+            expired_stock = sum(b.remaining for b in batches if b.expiry_date < today)
+            
+            effective_stock = (total_valid - near_expiry_stock) + (near_expiry_stock * near_expiry_discount)
+            
+            pickup_total = self.session.query(func.sum(Pickup.quantity))\
+                .join(Batch)\
+                .filter(and_(
+                    Batch.snack_id == snack.id,
+                    Pickup.picked_at >= start_date
+                ))\
+                .scalar() or 0
+            
+            daily_consumption_rate = pickup_total / days_lookback if days_lookback > 0 else 0
+            
+            projected_consumption = daily_consumption_rate * planning_days
+            suggested_replenish = max(0, int(round(projected_consumption - effective_stock)))
+            
+            batch_details = []
+            for b in batches:
+                days_left = (b.expiry_date - today).days
+                batch_details.append({
+                    'batch_id': b.id,
+                    'remaining': b.remaining,
+                    'expiry_date': b.expiry_date.isoformat(),
+                    'days_until_expiry': days_left,
+                    'status': 'expired' if days_left < 0 else 'near_expiry' if days_left <= near_expiry_days else 'valid',
+                    'source': b.source,
+                    'notes': b.notes
+                })
+            
+            needs_replenishment = effective_stock < threshold or suggested_replenish > 0
+            
+            if needs_replenishment:
+                result.append({
+                    'snack_id': snack.id,
+                    'snack_name': snack.name,
+                    'category': snack.category,
+                    'total_valid_stock': total_valid,
+                    'near_expiry_stock': near_expiry_stock,
+                    'expired_stock': expired_stock,
+                    'effective_stock': round(effective_stock, 1),
+                    'daily_consumption_rate': round(daily_consumption_rate, 2),
+                    'projected_consumption': round(projected_consumption, 1),
+                    'suggested_replenish': suggested_replenish,
+                    'needs_replenishment': needs_replenishment,
+                    'batch_details': batch_details
+                })
+        
+        return sorted(result, key=lambda x: x['suggested_replenish'], reverse=True)
     
     def get_snack_stock_detail(self, snack_id):
         batches = self.session.query(Batch)\
@@ -326,6 +461,138 @@ class StatisticsService:
             'reserved': r.reserved or 0,
             'consumed': (r.allocated or 0) - (r.reserved or 0)
         } for r in result]
+    
+    def get_stock_audit_report(self, days_lookback=30, planning_days=14, near_expiry_days=7, near_expiry_discount=0.3, replenish_threshold=10):
+        today = date.today()
+        near_expiry_threshold = today + relativedelta(days=near_expiry_days)
+        start_date = today - relativedelta(days=days_lookback)
+        
+        snacks = self.session.query(Snack).all()
+        snack_reports = []
+        summary = {
+            'total_snacks': len(snacks),
+            'total_valid_stock': 0,
+            'total_near_expiry_stock': 0,
+            'total_expired_stock': 0,
+            'total_suggested_replenish': 0,
+            'needs_replenishment_count': 0,
+            'urgent_expiry_count': 0
+        }
+        
+        for snack in snacks:
+            batches = self.session.query(Batch)\
+                .filter(Batch.snack_id == snack.id)\
+                .order_by(Batch.expiry_date)\
+                .all()
+            
+            total_valid = sum(b.remaining for b in batches if b.expiry_date >= today)
+            near_expiry_stock = sum(b.remaining for b in batches if near_expiry_threshold >= b.expiry_date >= today)
+            expired_stock = sum(b.remaining for b in batches if b.expiry_date < today)
+            total_quantity = sum(b.quantity for b in batches)
+            total_picked = sum(b.quantity - b.remaining for b in batches)
+            
+            effective_stock = (total_valid - near_expiry_stock) + (near_expiry_stock * near_expiry_discount)
+            
+            pickup_total = self.session.query(func.sum(Pickup.quantity))\
+                .join(Batch)\
+                .filter(and_(
+                    Batch.snack_id == snack.id,
+                    Pickup.picked_at >= start_date
+                ))\
+                .scalar() or 0
+            
+            daily_consumption_rate = pickup_total / days_lookback if days_lookback > 0 else 0
+            projected_consumption = daily_consumption_rate * planning_days
+            suggested_replenish = max(0, int(round(projected_consumption - effective_stock)))
+            needs_replenishment = effective_stock < replenish_threshold or suggested_replenish > 0
+            
+            near_expiry_ratio = round(near_expiry_stock / total_valid, 2) if total_valid > 0 else 0
+            urgent_expiry = near_expiry_ratio >= 0.5
+            
+            batch_details = []
+            for b in batches:
+                days_left = (b.expiry_date - today).days
+                picked_from_batch = b.quantity - b.remaining
+                batch_details.append({
+                    'batch_id': b.id,
+                    'initial_quantity': b.quantity,
+                    'picked': picked_from_batch,
+                    'remaining': b.remaining,
+                    'expiry_date': b.expiry_date.isoformat(),
+                    'days_until_expiry': days_left,
+                    'status': 'expired' if days_left < 0 else 'near_expiry' if days_left <= near_expiry_days else 'valid',
+                    'source': b.source,
+                    'notes': b.notes
+                })
+            
+            recent_pickups = self.session.query(Pickup)\
+                .join(Batch)\
+                .filter(and_(
+                    Batch.snack_id == snack.id,
+                    Pickup.picked_at >= start_date
+                ))\
+                .order_by(Pickup.picked_at.desc())\
+                .limit(10)\
+                .all()
+            
+            pickup_records = [{
+                'pickup_id': p.id,
+                'batch_id': p.batch_id,
+                'person': p.person,
+                'quantity': p.quantity,
+                'picked_at': p.picked_at.isoformat()
+            } for p in recent_pickups]
+            
+            snack_report = {
+                'snack_id': snack.id,
+                'snack_name': snack.name,
+                'category': snack.category,
+                'daily_limit': snack.daily_limit,
+                'stock_summary': {
+                    'total_quantity': total_quantity,
+                    'total_picked': total_picked,
+                    'total_valid_stock': total_valid,
+                    'near_expiry_stock': near_expiry_stock,
+                    'expired_stock': expired_stock,
+                    'near_expiry_ratio': near_expiry_ratio,
+                    'urgent_expiry': urgent_expiry
+                },
+                'consumption': {
+                    'days_lookback': days_lookback,
+                    'period_total_picked': pickup_total,
+                    'daily_consumption_rate': round(daily_consumption_rate, 2),
+                    'projected_consumption': round(projected_consumption, 1)
+                },
+                'replenishment': {
+                    'effective_stock': round(effective_stock, 1),
+                    'threshold': replenish_threshold,
+                    'suggested_replenish': suggested_replenish,
+                    'needs_replenishment': needs_replenishment,
+                    'explanation': f"基于过去{days_lookback}天日均消耗{round(daily_consumption_rate, 2)}个，预计{planning_days}天消耗{round(projected_consumption, 1)}个，有效库存{round(effective_stock, 1)}个（临期库存{near_expiry_stock}个按{int(near_expiry_discount*100)}%折算）"
+                },
+                'batch_details': batch_details,
+                'recent_pickups': pickup_records
+            }
+            
+            snack_reports.append(snack_report)
+            
+            summary['total_valid_stock'] += total_valid
+            summary['total_near_expiry_stock'] += near_expiry_stock
+            summary['total_expired_stock'] += expired_stock
+            summary['total_suggested_replenish'] += suggested_replenish
+            if needs_replenishment:
+                summary['needs_replenishment_count'] += 1
+            if urgent_expiry:
+                summary['urgent_expiry_count'] += 1
+        
+        category_stats = self.get_stock_by_category(near_expiry_days=near_expiry_days)
+        
+        return {
+            'report_date': today.isoformat(),
+            'summary': summary,
+            'category_stats': category_stats,
+            'snack_reports': snack_reports
+        }
 
 
 class ActivityService:

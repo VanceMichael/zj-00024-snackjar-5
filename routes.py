@@ -164,6 +164,26 @@ def get_activity_affected_stock():
     return jsonify(result)
 
 
+@api.route('/statistics/stock-audit-report', methods=['GET'])
+def get_stock_audit_report():
+    from app import session
+    service = StatisticsService(session)
+    days_lookback = request.args.get('days_lookback', 30, type=int)
+    planning_days = request.args.get('planning_days', 14, type=int)
+    near_expiry_days = request.args.get('near_expiry_days', 7, type=int)
+    near_expiry_discount = request.args.get('near_expiry_discount', 0.3, type=float)
+    replenish_threshold = request.args.get('replenish_threshold', 10, type=int)
+    
+    result = service.get_stock_audit_report(
+        days_lookback=days_lookback,
+        planning_days=planning_days,
+        near_expiry_days=near_expiry_days,
+        near_expiry_discount=near_expiry_discount,
+        replenish_threshold=replenish_threshold
+    )
+    return jsonify(result)
+
+
 @api.route('/activities', methods=['GET'])
 def get_activities():
     from app import session
